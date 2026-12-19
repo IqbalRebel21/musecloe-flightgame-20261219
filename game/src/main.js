@@ -1,296 +1,114 @@
-// main.js — boot, screen flow (hangar -> sortie -> debrief) and the fixed-step
-// loop wiring input, flight model, objectives, renderer, HUD and audio together.
-// ?scene=chase|cockpit|night|menu stages curated real states for screenshots.
-import { AIRCRAFT, SORTIES, skyById } from './data.js';
-import { buildClouds, buildScenery, terrainHeight } from './world.js';
-import { createPlane, stepPlane } from './aircraft.js';
-import {
-  crateLanded, createSortieState, currentObjective, reportCrash, reportLanding,
-  updateObjectives,
-} from './missions.js';
-import {
-  drawChaseAircraft, drawCratesAndRain, drawObjectives, drawRunways, drawScenery,
-  drawSky, drawTerrain, makeCamera,
-} from './render.js';
-import { drawDebrief, drawHud, drawMenu, drawPaused } from './hud.js';
-import { createInput } from './input.js';
-import { createAudio } from './audio.js';
-
-const canvas = document.getElementById('game');
-const ctx = canvas.getContext('2d');
-const status = document.getElementById('status');
-const input = createInput(canvas);
-const audio = createAudio();
-const scenery = buildScenery();
-scenery.clouds = buildClouds();
-
-const params = new URLSearchParams(window.location.search);
-const scene = params.get('scene');
-
-let width = 1280, height = 720;
-function resize() {
-  width = window.innerWidth; height = window.innerHeight;
-  canvas.width = width; canvas.height = height;
+// Boot, screen flow, fixed-step loop, screenshot scene staging (?scene=chase|cockpit|night|hangar).
+import {AIRCRAFT,SORTIES,SKIES} from './data.js';
+import {newPlane,stepPlane} from './aircraft.js';
+import {buildCourse,checkGoal,dropCheck,rankFor} from './missions.js';
+import {render} from './render.js';
+import {drawHUD,drawCockpit,drawHangar,drawDebrief} from './hud.js';
+import {makeInput} from './input.js';
+import {makeAudio} from './audio.js';
+const canvas=document.getElementById('game'),c=canvas.getContext('2d');
+const status=document.getElementById('status');
+let W=1280,H=720;
+function resize(){const dpr=Math.min(devicePixelRatio||1,1.5);
+ W=innerWidth;H=innerHeight;canvas.width=W*dpr;canvas.height=H*dpr;c.setTransform(dpr,0,0,dpr,0,0);}
+addEventListener('resize',resize);resize();
+const audio=makeAudio();
+const st={screen:'hangar',sel:0,selSortie:0,ac:AIRCRAFT[0],sortie:SORTIES[0],sky:SKIES[0],
+ p:newPlane(AIRCRAFT[0]),goals:[],gi:0,score:0,time:0,camera:'chase',toast:'',toastT:0,
+ stall:false,paused:false,combo:0,rank:null,t:0};
+function setupFlight(acI,sortieI){st.ac=AIRCRAFT[acI];st.sortie=SORTIES[sortieI];
+ st.sky=SKIES[st.sortie.sky];st.p=newPlane(st.ac);st.goals=buildCourse(st.sortie);
+ st.gi=0;st.score=0;st.time=0;st.combo=0;st.paused=false;st.camera='chase';}
+function toast(msg){st.toast=msg;st.toastT=2.6;}
+function startFlight(){setupFlight(st.sel,st.selSortie);st.screen='fly';
+ toast(`${st.sortie.name} — ${st.goals[0].label}`);audio.unlock();}
+const input=makeInput(canvas,(action,e)=>{
+ audio.unlock();
+ if(st.screen==='hangar'){
+  if(action==='left')st.sel=(st.sel+AIRCRAFT.length-1)%AIRCRAFT.length;
+  if(action==='right')st.sel=(st.sel+1)%AIRCRAFT.length;
+  if(action==='up')st.selSortie=(st.selSortie+SORTIES.length-1)%SORTIES.length;
+  if(action==='down')st.selSortie=(st.selSortie+1)%SORTIES.length;
+  if(action==='enter')startFlight();
+  if(action==='click'){const x=e.clientX,y=e.clientY,gw=(W*.58-26)/4;
+   if(x<W*.58&&y>108&&y<108+2*208){const col=Math.min(3,Math.floor((x-26)/gw)),
+     row=y>108+208?1:0;st.sel=row*4+col;}
+   else if(x>=W*.60&&y>120&&y<120+12*33)st.selSortie=Math.min(11,Math.floor((y-120)/33));}
+  return;}
+ if(action==='hangar'){st.screen='hangar';return;}
+ if(st.screen==='debrief'){if(action==='enter')startFlight();return;}
+ if(st.screen!=='fly')return;
+ if(action==='gear'&&!st.p.ground){st.p.gear=st.p.gear?0:1;toast(st.p.gear?'Gear down':'Gear up');}
+ if(action==='flap'){st.p.flap=st.p.flap?0:1;toast(st.p.flap?'Flaps down':'Flaps up');}
+ if(action==='camera')st.camera=st.camera==='chase'?'cockpit':'chase';
+ if(action==='sound')toast(audio.toggle()?'Sound on':'Sound off');
+ if(action==='pause')st.paused=!st.paused;
+ if(action==='wheel')st.p.thr=Math.max(0,Math.min(1,st.p.thr+(e.deltaY<0?.08:-.08)));
+ if(action==='drop'&&!st.p.ground){const res=dropCheck(st.p,st.goals[st.gi]);
+  if(res&&res.points>0){st.score+=res.points;st.gi++;toast(`${res.msg} +${res.points}`);audio.thud();}
+  else if(res)toast(res.msg);}
+});
+function update(dt){
+ st.t+=dt;if(st.toastT>0)st.toastT-=dt;
+ if(st.screen==='hangar'){ // scenic backdrop flight
+  st.ac=AIRCRAFT[st.sel];st.sortie=SORTIES[st.selSortie];st.sky=SKIES[1]; // dawn backdrop
+  st.p={...st.p,x:-700+Math.sin(st.t*.05)*300,z:-900+st.t*0,y:430,hdg:.6,pitch:0,roll:.18,speed:230,thr:.8,gear:0,flap:0,fuel:100,hull:100,vs:0,ground:0};
+  if(!st.goals.length)st.goals=buildCourse(st.sortie);
+  audio.update(0,0,false);return;}
+ if(st.screen!=='fly'||st.paused){audio.update(0,0,false);return;}
+ st.time+=dt;
+ const inp=input.read();
+ const{stall,landed}=stepPlane(st.p,st.ac,inp,dt,st.sky);
+ if(stall&&!st.stall)audio.beep();st.stall=stall;
+ audio.update(st.p.thr,st.p.speed,true);
+ const goal=st.goals[st.gi];
+ const res=checkGoal(st.p,goal,landed);
+ if(res){st.score+=res.points;st.combo=goal.kind==='ring'?st.combo+1:0;
+  toast(`${res.msg} +${res.points}`);audio.chime(st.combo);st.gi++;
+  if(st.gi>=st.goals.length){st.rank=rankFor(st.score,st.sortie.par,st.time,st.gi,st.goals.length);
+   st.screen='debrief';audio.fanfare();return;}}
+ if(landed){if(landed.crash){toast('Hard impact — hull damaged!');audio.thud();}
+  else if(landed.rough)toast('Rough touchdown — hull damaged');
+  else if(!res){st.p.fuel=100;st.p.hull=Math.min(st.ac.hull,st.p.hull+40);toast('Touched down — refuelled & repaired');}
+  if(st.p.hull<=0){st.rank=rankFor(st.score,st.sortie.par,st.time,st.gi,st.goals.length);
+   st.screen='debrief';}}
+ if(st.p.fuel<=0&&st.p.ground&&st.p.speed<5){st.rank=rankFor(st.score,st.sortie.par,st.time,st.gi,st.goals.length);
+  st.screen='debrief';}
 }
-window.addEventListener('resize', resize);
-resize();
-
-const sel = { aircraft: 1, sortie: 0 };
-let screen = 'menu'; // menu | flying | paused | debrief
-let cameraMode = 'chase';
-let plane = null;
-let state = null;
-let sky = skyById('noon');
-let crates = [];
-let time = 0;
-let warnCooldown = 0;
-let seenEvents = 0;
-
-// Menu backdrop: a gentle autopilot circuit over Palm Bay behind the hangar cards.
-let menuPlane = createPlane(AIRCRAFT[1], { x: -500, y: 430, z: -900, heading: 0.5, speed: 66 });
-let menuState = createSortieState(SORTIES[0], AIRCRAFT[1]);
-
-function startSortie() {
-  const aircraft = AIRCRAFT[sel.aircraft];
-  const sortie = SORTIES[sel.sortie];
-  sky = skyById(sortie.sky);
-  state = createSortieState(sortie, aircraft);
-  crates = [];
-  seenEvents = 0;
-  // Air start on final approach to the first goal, gear up, cruise speed.
-  const obj = currentObjective(state);
-  const heading = obj ? Math.atan2(obj.x - 0, obj.z - (-1500)) : 0;
-  plane = createPlane(aircraft, {
-    x: 0, y: 380, z: -1500, heading, speed: aircraft.cruise * 0.88, throttle: 0.74,
-  });
-  cameraMode = 'chase';
-  screen = 'flying';
-  audio.unlock();
-  status.textContent = `${sortie.name} started in the ${aircraft.name}`;
+function frame(){
+ const{target}=render(c,W,H,st);
+ if(st.screen==='hangar')drawHangar(c,W,H,st.sel,st.selSortie,st.t);
+ else{if(st.camera==='cockpit')drawCockpit(c,W,H,st);
+  drawHUD(c,W,H,st,target);
+  if(st.screen==='debrief')drawDebrief(c,W,H,st,st.rank);}
+ status.textContent=st.screen==='fly'?`${st.sortie.name}, goal ${st.gi+1} of ${st.goals.length}, score ${st.score}`:'Skyward Archipelago hangar';
 }
-
-function dropCrate() {
-  if (!state || state.crates <= 0 || plane.onGround) return;
-  state.crates -= 1;
-  crates.push({
-    x: plane.x, y: plane.y - 4, z: plane.z,
-    vx: Math.sin(plane.heading) * plane.speed * 0.55,
-    vz: Math.cos(plane.heading) * plane.speed * 0.55, vy: -2,
-  });
-  audio.drop();
+// --- screenshot staging: deterministic composed scenes ---
+function stage(name){
+ const ahead=(dist,side,alt)=>({x:st.p.x+Math.sin(st.p.hdg)*dist+Math.cos(st.p.hdg)*side,
+  z:st.p.z+Math.cos(st.p.hdg)*dist-Math.sin(st.p.hdg)*side,y:alt});
+ if(name==='chase'){setupFlight(0,0);st.screen='fly';
+  Object.assign(st.p,{x:-620,z:-520,y:458,hdg:20*Math.PI/180,pitch:.03,roll:-.22,speed:230,thr:.8,gear:0,ground:0,fuel:100,hull:100});
+  st.gi=2;st.score=1875;st.time=74;toast('Ring threaded +640');
+  [[680,0,520],[1250,-40,555],[1850,30,590]].forEach(([d,s,a],i)=>
+   Object.assign(st.goals[st.gi+i],ahead(d,s,a),{kind:'ring',hdg:st.p.hdg,label:`Ring ${st.gi+i+1}/6`}));
+ }else if(name==='cockpit'){setupFlight(1,1);st.screen='fly';st.camera='cockpit';st.sortie=SORTIES[0];
+  Object.assign(st.p,{x:0,z:-760,y:104,hdg:0,pitch:-.11,roll:0,speed:173,thr:.42,gear:1,flap:1,ground:0,fuel:88,hull:100,vs:-3});
+  st.gi=st.goals.length-1;st.score=2400;st.time=132;
+ }else if(name==='night'){setupFlight(2,6);st.screen='fly';
+  Object.assign(st.p,{x:-260,z:-330,y:316,hdg:52*Math.PI/180,pitch:.02,roll:-.16,speed:346,thr:.82,gear:0,ground:0,fuel:80,hull:70});
+  st.gi=0;st.score=5125;st.time=143;toast('Ring threaded +725 — dead centre!');
+  [[760,0,380],[1400,-45,415],[2050,35,450],[2700,-25,485]].forEach(([d,s,a],i)=>
+   Object.assign(st.goals[i],ahead(d,s,a),{kind:'ring',hdg:st.p.hdg,label:`Ring ${i+1}/10`}));
+ }else if(name==='hangar'){st.screen='hangar';st.sel=4;st.selSortie=6;setupFlight(4,6);st.screen='hangar';st.sky=SKIES[1];
+  Object.assign(st.p,{x:-700,z:-900,y:430,hdg:.6,roll:.18,speed:230,thr:.8,gear:0,ground:0});}
 }
-
-function handleFlightEvent(event) {
-  if (!event) return;
-  if (event === 'takeoff') audio.takeoff();
-  else if (event.startsWith('landing:')) {
-    const quality = event.split(':')[1];
-    const strip = nearestStrip();
-    if (strip) reportLanding(state, strip, quality);
-    audio.thud();
-  } else if (event.startsWith('crash:')) {
-    const why = { sea: 'Ditched in the sea', terrain: 'Flew into the island', hull: 'Airframe gave up' }[event.split(':')[1]];
-    reportCrash(state, why || 'Crashed');
-    audio.crash();
-    screen = 'debrief';
-  }
-}
-
-function nearestStrip() {
-  let best = null, bestD = 1e9;
-  for (const o of state.objectives) void o;
-  const strips = [
-    { id: 'palm', name: 'Palm Bay Intl', x: 0, z: 0 },
-    { id: 'north', name: 'North Strip', x: -2700, z: 2100 },
-    { id: 'ember', name: 'Ember Field', x: 2500, z: -1750 },
-  ];
-  for (const s of strips) {
-    const d = Math.hypot(plane.x - s.x, plane.z - s.z);
-    if (d < bestD) { bestD = d; best = s; }
-  }
-  // Prefer the real strip record (with elev/heading) from objectives when present.
-  const obj = state.objectives.find((o) => o.kind === 'land' && o.strip.id === best.id);
-  return obj ? obj.strip : best;
-}
-
-function stepCrates(dt) {
-  for (const crate of crates) {
-    crate.vy = Math.max(crate.vy - 9.8 * dt * 0.55, -13); // parachute descent
-    crate.vx *= (1 - dt * 0.7); crate.vz *= (1 - dt * 0.7);
-    crate.x += crate.vx * dt; crate.z += crate.vz * dt; crate.y += crate.vy * dt;
-    const ground = Math.max(terrainHeight(crate.x, crate.z), 0);
-    if (crate.y <= ground + 1) {
-      crate.landed = true;
-      crateLanded(state, crate.x, crate.z);
-      audio.thud();
-    }
-  }
-  crates = crates.filter((c) => !c.landed);
-}
-
-function playEventSounds() {
-  while (seenEvents < state.events.length) {
-    const e = state.events[seenEvents++];
-    if (e.text.startsWith('Ring')) audio.ring(state.combo);
-    else if (e.text.startsWith('Photo')) audio.photo();
-    else if (e.tone === 'good') audio.ring(2);
-  }
-  if (state.finished && screen === 'flying') {
-    screen = 'debrief';
-    if (state.completed) audio.fanfare();
-  }
-}
-
-function handleActions() {
-  for (const action of input.takeActions()) {
-    if (action === 'pointer' || action === 'confirm') audio.unlock();
-    if (action === 'mute') audio.toggleMute();
-    if (screen === 'menu') {
-      if (action === 'left') sel.aircraft = (sel.aircraft + AIRCRAFT.length - 1) % AIRCRAFT.length;
-      else if (action === 'right') sel.aircraft = (sel.aircraft + 1) % AIRCRAFT.length;
-      else if (action === 'up') sel.sortie = (sel.sortie + SORTIES.length - 1) % SORTIES.length;
-      else if (action === 'down') sel.sortie = (sel.sortie + 1) % SORTIES.length;
-      else if (action === 'confirm') startSortie();
-    } else if (screen === 'flying') {
-      if (action === 'gear') plane.gear = !plane.gear;
-      else if (action === 'flaps') plane.flaps = !plane.flaps;
-      else if (action === 'camera') cameraMode = cameraMode === 'chase' ? 'cockpit' : 'chase';
-      else if (action === 'drop') dropCrate();
-      else if (action === 'pause') screen = 'paused';
-      else if (action === 'menu') screen = 'menu';
-    } else if (screen === 'paused') {
-      if (action === 'pause' || action === 'confirm') screen = 'flying';
-      else if (action === 'menu') screen = 'menu';
-    } else if (screen === 'debrief') {
-      if (action === 'confirm') startSortie();
-      else if (action === 'menu') screen = 'menu';
-    }
-  }
-}
-
-function update(dt) {
-  time += dt;
-  handleActions();
-  if (screen === 'menu') {
-    // Autopilot circle for the backdrop.
-    menuPlane.heading += dt * 0.11;
-    menuPlane.roll = 0.34;
-    menuPlane.x += Math.sin(menuPlane.heading) * menuPlane.speed * dt;
-    menuPlane.z += Math.cos(menuPlane.heading) * menuPlane.speed * dt;
-    menuPlane.y = 430 + Math.sin(time * 0.24) * 60;
-    menuPlane.propAngle += dt * 40;
-    sky = skyById('noon');
-    audio.update(menuPlane, false);
-    return;
-  }
-  if (screen !== 'flying') { audio.update(plane, false); return; }
-  const controls = input.read();
-  // Fixed substeps keep the flight model stable at any frame rate.
-  const steps = Math.max(1, Math.round(dt / (1 / 120)));
-  const h = dt / steps;
-  for (let i = 0; i < steps; i++) {
-    handleFlightEvent(stepPlane(plane, controls, h, sky));
-    if (screen !== 'flying') break;
-  }
-  updateObjectives(state, plane, dt);
-  stepCrates(dt);
-  playEventSounds();
-  warnCooldown -= dt;
-  if ((plane.stalled || plane.fuel <= 0) && warnCooldown <= 0) {
-    audio.warn();
-    warnCooldown = 1.1;
-  }
-  audio.update(plane, true);
-}
-
-function render() {
-  const activePlane = screen === 'menu' ? menuPlane : plane;
-  const activeState = screen === 'menu' ? menuState : state;
-  const cam = makeCamera(activePlane, screen === 'menu' ? 'chase' : cameraMode, width, height);
-  drawSky(ctx, cam, sky, time);
-  drawTerrain(ctx, cam, sky, time);
-  drawRunways(ctx, cam, sky, time);
-  drawScenery(ctx, cam, sky, scenery, time);
-  if (screen !== 'menu') drawObjectives(ctx, cam, sky, activeState, time);
-  drawCratesAndRain(ctx, cam, sky, crates, time);
-  if (screen === 'menu' || cameraMode === 'chase') drawChaseAircraft(ctx, cam, activePlane, time);
-  if (screen === 'menu') drawMenu(ctx, width, height, sel);
-  else {
-    drawHud(ctx, cam, plane, state, time, cameraMode);
-    if (screen === 'paused') drawPaused(ctx, width, height);
-    if (screen === 'debrief') drawDebrief(ctx, width, height, state);
-  }
-}
-
-/**
- * Screenshot staging: real game states, curated. chase = gold ring + terrain +
- * runway ahead at noon; cockpit = lit gauges on final to Palm Bay at dawn;
- * night = lantern city + lit rings; menu = hangar over the islands.
- */
-function stageScene(name) {
-  if (name === 'menu') {
-    sel.aircraft = 4; sel.sortie = 6;
-    menuPlane = createPlane(AIRCRAFT[4], { x: -650, y: 470, z: -1050, heading: 0.62, speed: 120, roll: 0.3 });
-    screen = 'menu';
-    return;
-  }
-  if (name === 'cockpit') {
-    // Final approach to Palm Bay at dawn: runway ahead, gear down, gauges lit.
-    sel.aircraft = 1; sel.sortie = 0;
-    startSortie();
-    sky = skyById('dawn');
-    state.sortie = { ...state.sortie, sky: 'dawn' }; // HUD label matches the staged sky
-    state.index = state.objectives.length - 1; // the landing goal
-    state.objectives.forEach((o, i) => { o.done = i < state.index; });
-    state.ringsHit = 6;
-    plane = createPlane(AIRCRAFT[1], { x: 18, y: 132, z: -790, heading: 0.015, speed: 48, throttle: 0.52, gear: true, pitch: -0.035 });
-    plane.flaps = true;
-    state.score = 3950; state.time = 128;
-    cameraMode = 'cockpit';
-    return;
-  }
-  if (name === 'night') {
-    sel.aircraft = 2; sel.sortie = 6;
-    startSortie();
-    const obj = currentObjective(state);
-    plane = createPlane(AIRCRAFT[2], {
-      x: obj.x - Math.sin(0.9) * 620, y: obj.y + 26, z: obj.z - Math.cos(0.9) * 620,
-      heading: 0.9, speed: 96, throttle: 0.82, roll: -0.22,
-    });
-    state.score = 5125; state.time = 143; state.combo = 4; state.ringsHit = 4;
-    state.events.push({ text: 'Ring threaded +725 — dead centre!', tone: 'good', at: 140 });
-    return;
-  }
-  // chase (cover): noon, banking toward the gold ring 560 m ahead, Palm Bay below.
-  sel.aircraft = 0; sel.sortie = 0;
-  startSortie();
-  state.index = 2;
-  state.objectives[0].done = true; state.objectives[1].done = true;
-  const obj = currentObjective(state);
-  const heading = Math.atan2(obj.x - 120, obj.z - (-1250));
-  const back = 405; // ring fills the frame ahead of the aircraft
-  plane = createPlane(AIRCRAFT[0], {
-    x: obj.x - Math.sin(heading) * back, y: obj.y + 14, z: obj.z - Math.cos(heading) * back,
-    heading, speed: 64, throttle: 0.8, roll: 0.3,
-  });
-  state.score = 1875; state.time = 74; state.combo = 2; state.ringsHit = 2;
-  state.events.push({ text: 'Ring threaded +640', tone: 'good', at: 71 });
-}
-
-if (scene) {
-  stageScene(scene);
-  time = 12.4;
-  render();
-  render();
-  window.__shotReady = true;
-} else {
-  let last = performance.now();
-  const frame = (now) => {
-    const dt = Math.min(0.05, (now - last) / 1000);
-    last = now;
-    update(dt);
-    render();
-    requestAnimationFrame(frame);
-  };
-  requestAnimationFrame(frame);
-}
+const scene=new URLSearchParams(location.search).get('scene');
+if(scene)stage(scene);else setupFlight(0,0),st.screen='hangar';
+let last=performance.now(),acc=0;
+function loop(now){requestAnimationFrame(loop);
+ let dt=Math.min(.1,(now-last)/1000);last=now;
+ if(scene){st.t+=dt;if(st.toastT>0)st.toastT=2;frame();return;} // staged scenes hold composition
+ acc+=dt;while(acc>1/60){update(1/60);acc-=1/60;}
+ frame();}
+requestAnimationFrame(loop);

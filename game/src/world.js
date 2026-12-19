@@ -1,139 +1,45 @@
-// world.js — the archipelago itself: a deterministic heightfield of three islands,
-// flattened airfields, and the scenery anchors (trees, city blocks, turbines, boats)
-// the renderer projects. Same seed, same islands, every flight.
-import { LANDMARKS, STRIPS } from './data.js';
-
-export const WORLD_RADIUS = 6800; // metres from origin to open sea in every direction
-
-/** Deterministic RNG (mulberry32) so courses and scenery are identical per seed. */
-export function makeRng(seed) {
-  let a = seed >>> 0;
-  return function next() {
-    a = (a + 0x6d2b79f5) >>> 0;
-    let t = a;
-    t = Math.imul(t ^ (t >>> 15), t | 1);
-    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
-    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
-  };
+// Deterministic archipelago heightfield + scenery. World: x east, z north, y up (metres).
+import {STRIPS} from './data.js';
+export function rng(seed){let s=seed>>>0||1;return()=>{s=(s*1664525+1013904223)>>>0;return s/4294967296;};}
+const ISLES=[ // cx,cz,radius,height
+ [0,600,2600,150],[-2800,3800,1900,520],[3000,4700,1900,430],[1500,-1500,900,90],
+ [2400,-2600,1100,110],[-900,-1700,1300,120],[-2200,-2500,1000,70],[900,-800,900,60],
+ [-1500,1300,1500,210],[3800,800,1200,130],[-3800,-200,1100,100]];
+function noise(x,z){return Math.sin(x*.0016+z*.0011)*.5+Math.sin(x*.004-z*.0031)*.3+Math.sin((x+z)*.009)*.2;}
+export function groundH(x,z){
+ let h=-26;
+ for(const[cx,cz,r,ht]of ISLES){const d=Math.hypot(x-cx,z-cz)/r;if(d<1.6)h=Math.max(h,-26+ht*Math.pow(Math.max(0,1-d*d),1.35)*(1+.22*noise(x,z)));}
+ // volcano crater
+ const vd=Math.hypot(x+2800,z-3800); if(vd<260)h-= (260-vd)*.55;
+ // flatten strips
+ for(const s of STRIPS){const a=s.hdg*Math.PI/180,dx=x-s.x,dz=z-s.z;
+  const along=dx*Math.sin(a)+dz*Math.cos(a),across=dx*Math.cos(a)-dz*Math.sin(a);
+  const t=Math.max(Math.abs(along)/(s.len*.72),Math.abs(across)/(s.wid*2.6));
+  if(t<1){const base=s===STRIPS[0]?14:(s===STRIPS[1]?120:150);h=h*t*t+base*(1-t*t);}}
+ return h;
 }
-
-/** Stable 2D hash in [0,1) for scattering props on the terrain grid. */
-export function hash2(x, z) {
-  let h = Math.imul(x | 0, 374761393) + Math.imul(z | 0, 668265263);
-  h = Math.imul(h ^ (h >>> 13), 1274126177);
-  return ((h ^ (h >>> 16)) >>> 0) / 4294967296;
-}
-
-function gauss(x, z, cx, cz, radius, height) {
-  const dx = x - cx, dz = z - cz;
-  return height * Math.exp(-(dx * dx + dz * dz) / (radius * radius));
-}
-
-/**
- * Terrain height in metres at world (x,z). Three island masses with named peaks,
- * a reef shallows, rolling sine detail, and flat pads carved for each strip and town.
- * Below ~2 m is sea floor; the renderer paints water over it.
- */
-export function terrainHeight(x, z) {
-  let h = -26;
-  h += gauss(x, z, 150, 150, 2300, 150);      // main island, Palm Bay
-  h += gauss(x, z, -2600, 2050, 1500, 210);   // north island, Frost Crown
-  h += gauss(x, z, 2350, -1650, 1400, 240);   // ember island, Ember Peak
-  h += gauss(x, z, -1500, -2600, 800, 95);    // Sister Isles
-  h += gauss(x, z, -950, -1250, 420, 55);     // lighthouse rock
-  h += gauss(x, z, 1500, -2900, 900, 34);     // sunken reef shallows
-  h += gauss(x, z, 1900, -900, 620, 300);     // Ember Peak cone
-  h += gauss(x, z, -2100, 1500, 700, 330);    // Frost Crown cone
-  h += gauss(x, z, 1250, 1650, 800, 120);     // Turbine Ridge
-  // Rolling detail, stronger inland so beaches stay smooth.
-  const inland = Math.max(0, Math.min(1, h / 90));
-  h += inland * (Math.sin(x * 0.0042 + z * 0.0017) * 16
-    + Math.sin(x * 0.0011 - z * 0.0038) * 22
-    + Math.sin((x + z) * 0.009) * 5);
-  // Carve flat pads: airfields and towns sit level whatever the hills do.
-  // Wide pads keep the final-approach path clear of hills at both thresholds.
-  for (const s of STRIPS) h = flattenPad(x, z, s.x, s.z, s.length * 1.08, s.elev, h);
-  h = flattenPad(x, z, 520, 260, 620, 16, h);    // Palm Bay City
-  h = flattenPad(x, z, -2350, 1750, 480, 24, h); // Harbour Town
-  return h;
-}
-
-function flattenPad(x, z, cx, cz, radius, elev, h) {
-  const d = Math.hypot(x - cx, z - cz);
-  if (d >= radius) return h;
-  // Fully flat inside 70% of the radius (runway + approach), smoothstep out to hills.
-  const t = Math.max(0, (d / radius - 0.7) / 0.3);
-  const k = t * t * (3 - 2 * t);
-  return elev + (h - elev) * k;
-}
-
-/** Distance from a point to a strip's centreline segment; used for landing checks. */
-export function stripLocal(strip, x, z) {
-  const fx = Math.sin(strip.heading), fz = Math.cos(strip.heading);
-  const rx = Math.cos(strip.heading), rz = -Math.sin(strip.heading);
-  const dx = x - strip.x, dz = z - strip.z;
-  return { along: dx * fx + dz * fz, across: dx * rx + dz * rz };
-}
-
-export function onStrip(x, z) {
-  for (const s of STRIPS) {
-    const l = stripLocal(s, x, z);
-    if (Math.abs(l.along) <= s.length / 2 && Math.abs(l.across) <= s.width / 2) return s;
-  }
-  return null;
-}
-
-/**
- * Scenery props generated once from the heightfield: ~900 trees, two towns of
- * lit blocks, ridge turbines, harbour boats and the lighthouse. Each prop is a
- * plain record the renderer billboards or extrudes; nothing here draws.
- */
-export function buildScenery() {
-  const rng = makeRng(20261219);
-  const trees = [];
-  for (let i = 0; i < 5200 && trees.length < 950; i++) {
-    const x = (rng() * 2 - 1) * 4600, z = (rng() * 2 - 1) * 4600;
-    const h = terrainHeight(x, z);
-    if (h < 8 || h > 210) continue;
-    if (onStrip(x, z)) continue;
-    if (Math.hypot(x - 520, z - 260) < 430 || Math.hypot(x + 2350, z - 1750) < 330) continue;
-    trees.push({ x, z, y: h, s: 0.7 + rng() * 0.9, palm: h < 46, lean: rng() * 0.24 - 0.12 });
-  }
-  const buildings = [];
-  const town = (cx, cz, count, spread, maxH) => {
-    for (let i = 0; i < count; i++) {
-      const a = rng() * Math.PI * 2, r = Math.sqrt(rng()) * spread;
-      const x = cx + Math.cos(a) * r, z = cz + Math.sin(a) * r;
-      const h = terrainHeight(x, z);
-      if (h < 4) continue;
-      buildings.push({ x, z, y: h, w: 26 + rng() * 34, d: 26 + rng() * 34,
-        hgt: 22 + Math.pow(rng(), 1.8) * maxH, tone: rng(), lit: rng() });
-    }
-  };
-  town(520, 260, 150, 430, 150);   // Palm Bay City towers
-  town(-2350, 1750, 80, 320, 70);  // Harbour Town
-  const turbines = [];
-  for (let i = 0; i < 9; i++) {
-    const x = 900 + i * 95, z = 1500 + Math.sin(i * 1.3) * 260;
-    turbines.push({ x, z, y: terrainHeight(x, z), phase: rng() * 6.28 });
-  }
-  const boats = [];
-  for (let i = 0; i < 26; i++) {
-    const a = rng() * Math.PI * 2, r = 1500 + rng() * 3200;
-    const x = Math.cos(a) * r, z = Math.sin(a) * r;
-    if (terrainHeight(x, z) > 0) continue;
-    boats.push({ x, z, heading: rng() * 6.28, s: 0.8 + rng() * 1.4, tone: rng() });
-  }
-  return { trees, buildings, turbines, boats, landmarks: LANDMARKS };
-}
-
-/** Cloud puffs drifting over the islands; positions wrap around the pilot. */
-export function buildClouds() {
-  const rng = makeRng(777);
-  const clouds = [];
-  for (let i = 0; i < 90; i++) {
-    clouds.push({ x: (rng() * 2 - 1) * 5200, z: (rng() * 2 - 1) * 5200,
-      y: 520 + rng() * 620, s: 130 + rng() * 260, tone: rng() });
-  }
-  return clouds;
-}
+export const stripBase=i=>[14,120,150][i];
+function scatter(seed,n,test){const r=rng(seed),out=[];let guard=n*30;
+ while(out.length<n&&guard-->0){const x=(r()-.5)*10000,z=(r()-.5)*11000+800,h=groundH(x,z);
+  if(test(x,z,h,r))out.push({x,z,h,r:r()});}return out;}
+const clearOfStrips=(x,z)=>STRIPS.every(s=>Math.hypot(x-s.x,z-s.z)>s.len*.72);
+export const TREES=scatter(7,1100,(x,z,h,r)=>h>4&&h<230&&Math.hypot(x-650,z-500)>520&&clearOfStrips(x,z));
+export const PALMS=scatter(9,260,(x,z,h)=>h>2&&h<26&&clearOfStrips(x,z));
+export const BUILDINGS=(()=>{const r=rng(21),out=[];
+ for(let i=0;i<210;i++){const a=r()*6.283,d=Math.pow(r(),.6)*620,x=650+Math.cos(a)*d*1.25,z=500+Math.sin(a)*d,h=groundH(x,z);
+  if(h<3||!clearOfStrips(x,z))continue;out.push({x,z,h,w:26+r()*38,d:26+r()*38,ht:(1-d/750)*(30+r()*78)+14,rot:(r()-.5)*.5,seed:r()});}
+ for(let i=0;i<70;i++){const a=r()*6.283,d=r()*420,x=-900+Math.cos(a)*d,z=-1600+Math.sin(a)*d,h=groundH(x,z);
+  if(h<3)continue;out.push({x,z,h,w:20+r()*24,d:20+r()*24,ht:14+r()*26,rot:r(),seed:r(),village:1});}
+ return out;})();
+export const TURBINES=(()=>{const out=[];for(let i=0;i<14;i++){const x=-2100+i*105,z=1050+Math.sin(i*1.3)*260;out.push({x,z,h:groundH(x,z),ph:i*1.7});}return out;})();
+export const BOATS=scatter(31,26,(x,z,h)=>h<-12).map(b=>({...b,rot:b.r*6.28}));
+export const LANTERNS=scatter(43,120,(x,z,h)=>h>3&&h<160&&Math.hypot(x+900,z+1600)<900||h>3&&Math.hypot(x-650,z-500)<800);
+export const ROADS=[
+ [[0,-420],[300,-100],[650,500],[1100,900],[1500,1500]],
+ [[650,500],[-400,800],[-1500,1200],[-2200,2400],[-2600,3200]],
+ [[650,500],[900,-700],[1400,-1300]],
+ [[-900,-1600],[-300,-900],[300,-500],[900,-700]],
+ [[2800,4200],[2200,3000],[1500,1800],[1100,900]],
+];
+export const BRIDGE={x1:420,z1:-980,x2:1380,z2:-560};
+export const LIGHTHOUSE={x:1500,z:-1400};

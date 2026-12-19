@@ -10,25 +10,30 @@ own static files — no build step, no network, no libraries. Open
 
 ## The game
 
-You are the archipelago's mail-and-everything pilot. Three islands, three
-landing strips, eight sorties: thread gold ring slaloms over the volcano,
-parachute mail crates onto lit pads, photograph landmarks on low passes, ferry
-between strips, and bring her home through monsoon rain or lantern-lit night.
+You are the archipelago's mail-and-everything pilot. Three landing strips,
+twelve sorties: thread gold ring slaloms over the volcano, parachute mail
+crates onto lit pads, photograph landmarks on low passes, ferry between
+strips, and bring her home through monsoon rain, aurora or lantern-lit night.
 Every sortie is a set of decisions — throttle against fuel, speed against
 stall, a greased landing against a bent airframe.
 
-- **6 aircraft** with real stat differences — Kestrel trainer, Albatross
+- **8 aircraft** with real stat differences — Kestrel trainer, Albatross
   mailplane, Viper ring racer, Heron seaplane (lands on water), Falcon jet,
-  Moth biplane — each with its own cruise/stall speeds, turn rate, fuel burn
-  and hull.
-- **8 sorties** (ring slalom, mail drop, photo survey, three-strip ferry,
-  storm relief, night run, grand tour) × **6 skies** (tropic noon, coral
-  dawn, ember dusk, frost morning, monsoon storm with rain and gusts, lantern
-  night) = **288** aircraft/sortie/sky combinations, each course generated
-  from its sortie seed.
-- **A real heightfield archipelago**: Palm Bay city, Ember Peak, Frost Crown,
-  Coral Lighthouse, Turbine Ridge, Sister Isles — patchwork fields, ~950
-  trees, 230 town buildings with lit windows, wind turbines, sailboats.
+  Moth biplane, Condor twin-engine freighter, Sparrow glider — each with its
+  own cruise/stall speeds, turn rate, fuel burn and hull, and its own shaded
+  chase view and hangar profile (prop blur, swept jet wing, floats, double
+  wing, twin nacelles, long glider wing).
+- **12 sorties** (ring slaloms, mail drops, photo surveys, three-strip ferry,
+  monsoon relief, lantern night run, aurora courier, grand tour) × **8 skies**
+  (tropic noon, coral dawn, ember dusk, frost morning, monsoon storm with rain
+  and gusts, lantern night, aurora night, golden hour) = **768**
+  aircraft/sortie/sky combinations, each course generated from its sortie seed.
+- **A real heightfield archipelago** with **9 landmarks**: Palm Bay city,
+  Ember Peak volcano (lava crater and smoke), Frost Crown, Coral Lighthouse
+  with a rotating beam, Turbine Ridge, Sister Isles, harbor and bridge,
+  Lantern Village, Coral Reef — patchwork fields, roads with centre lines,
+  1,100 trees and 260 palms, 221 buildings with lit windows, 14 wind
+  turbines, 26 sailboats, approach/PAPI/edge lights on every strip.
 - **Honest flight model**: banked turns, stall with nose-drop, gear/flap drag,
   fuel burn, hull damage and smoke, ground roll, take-off, graded landings
   (greased/firm/hard), refuel and repair on touchdown, engine-out glides.

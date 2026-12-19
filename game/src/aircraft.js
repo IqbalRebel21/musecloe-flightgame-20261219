@@ -1,286 +1,151 @@
-// aircraft.js — the flight model and the aeroplane you see. Arcade-honest physics:
-// throttle vs drag, lift vs stall, banked turns, gear/flap drag, fuel burn, hull
-// damage, ground roll, take-off and graded landings. Plus the chase-view aircraft
-// painter (prop, float, jet and biplane silhouettes from the data table).
-import { onStrip, terrainHeight } from './world.js';
-
-export function createPlane(aircraft, start) {
-  const s = start || {};
-  return {
-    aircraft,
-    x: s.x ?? 0, y: s.y ?? 320, z: s.z ?? -1400,
-    heading: s.heading ?? 0, pitch: s.pitch ?? 0.02, roll: s.roll ?? 0,
-    speed: s.speed ?? aircraft.cruise * 0.85,
-    throttle: s.throttle ?? 0.72,
-    fuel: aircraft.fuel, hull: aircraft.hull,
-    gear: s.gear ?? false, flaps: false,
-    onGround: s.onGround ?? false, verticalSpeed: 0,
-    stalled: false, propAngle: 0, smoke: 0,
-  };
+// Flight model + shaded aircraft painters (chase rear-quarter, hangar side profile).
+import {groundH,stripBase} from './world.js';
+import {STRIPS} from './data.js';
+export function newPlane(ac,strip=0){const s=STRIPS[strip];
+ return{x:s.x-Math.sin(s.hdg*Math.PI/180)*s.len*.32,z:s.z-Math.cos(s.hdg*Math.PI/180)*s.len*.32,
+  y:stripBase(strip)+3,hdg:s.hdg*Math.PI/180,pitch:0,roll:0,speed:0,thr:0,gear:1,flap:0,
+  fuel:100,hull:ac.hull,ground:1,vs:0,smoke:0};}
+export function stepPlane(p,ac,inp,dt,sky){
+ const gust=sky.rain?Math.sin(performance.now()*.0013)*.12:0;
+ p.thr=Math.max(0,Math.min(1,p.thr+inp.thr*dt*.55));
+ if(p.fuel<=0)p.thr=0;
+ p.fuel=Math.max(0,p.fuel-p.thr*ac.fuel*dt*.16);
+ const targetPitch=inp.pitch*.42, targetRoll=inp.roll*.95+gust;
+ p.pitch+=(targetPitch-p.pitch)*Math.min(1,dt*3.2);
+ p.roll+=(targetRoll-p.roll)*Math.min(1,dt*3.6);
+ const stall=p.speed<ac.stall&&!p.ground;
+ if(stall)p.pitch-=dt*.55;
+ if(!p.ground)p.hdg+=Math.sin(p.roll)*ac.turn*dt*.62*(140/Math.max(90,p.speed));
+ const drag=(p.gear?.14:0)+(p.flap?.1:0)+Math.abs(p.roll)*.05;
+ const accel=(p.thr*ac.cruise*(1-drag)-p.speed)*.24-Math.sin(p.pitch)*42-(p.ground?9:0);
+ p.speed=Math.max(0,p.speed+accel*dt);
+ if(inp.brake&&p.ground)p.speed=Math.max(0,p.speed-70*dt);
+ const v=p.speed/3.6;
+ p.x+=Math.sin(p.hdg)*Math.cos(p.pitch)*v*dt;
+ p.z+=Math.cos(p.hdg)*Math.cos(p.pitch)*v*dt;
+ p.vs=Math.sin(p.pitch)*v-(stall?9:0);
+ p.y+=p.vs*dt;
+ const gh=Math.max(groundH(p.x,p.z),0),floor=gh+3;
+ let landed=null;
+ if(p.y<=floor){
+  if(!p.ground){const onStrip=STRIPS.findIndex((s,i)=>Math.hypot(p.x-s.x,p.z-s.z)<s.len*.55&&Math.abs(p.y-stripBase(i))<26);
+   const water=groundH(p.x,p.z)<0;
+   if((onStrip>=0&&p.gear)||(water&&ac.kind==='float'))landed={strip:onStrip,water,vs:p.vs,speed:p.speed};
+   else if(p.vs<-13||p.speed>ac.cruise*.75){p.hull-=34;landed={crash:1,vs:p.vs};}
+   else{p.hull-=12;landed={rough:1,vs:p.vs};}}
+  p.y=floor;p.ground=1;if(p.pitch<0)p.pitch=0;
+  if(p.speed>ac.stall*1.12&&p.pitch>.1)p.ground=0;
+ }else if(p.y>floor+2)p.ground=0;
+ if(p.y>1500){p.y=1500;p.pitch=Math.min(p.pitch,0);}
+ p.smoke=p.hull<45?1:0;
+ return{stall,landed};
 }
-
-/**
- * One physics step. input = {pitch, roll, throttleDelta} in [-1,1].
- * Returns an event string for take-off, touchdown quality, splash or crash.
- */
-export function stepPlane(plane, input, dt, weather) {
-  const a = plane.aircraft;
-  const gust = weather ? weather.gust : 0;
-  plane.throttle = clamp(plane.throttle + input.throttleDelta * dt * 0.55, 0, 1);
-  if (plane.fuel <= 0) plane.throttle = 0;
-
-  // Attitude: pitch and bank answer at every speed, slower when slow (heavy controls).
-  const authority = clamp(plane.speed / a.cruise, 0.35, 1.25);
-  const targetRoll = input.roll * 1.05;
-  plane.roll += (targetRoll - plane.roll) * Math.min(1, dt * 3.2 * authority);
-  plane.pitch = clamp(plane.pitch + input.pitch * dt * 0.85 * authority, -0.62, 0.58);
-  if (!input.pitch) plane.pitch += (0.015 - plane.pitch) * Math.min(1, dt * 0.7);
-
-  // Banked turn: heading rate follows roll and speed, the way a real wing turns you.
-  if (!plane.onGround) {
-    plane.heading += Math.sin(plane.roll) * a.turn * authority * dt * (a.cruise / Math.max(30, plane.speed)) * 1.55;
-  } else {
-    plane.heading += input.roll * dt * 0.55 * clamp(plane.speed / 18, 0, 1); // nosewheel steering
-  }
-
-  // Speed: thrust against drag (gear, flaps, rain, climbing all cost speed).
-  // Drag is sized per aircraft so full throttle settles just past cruise speed.
-  const dragC = a.accel / Math.pow(a.cruise * 1.12, 2)
-    * (1 + (plane.gear ? 0.45 : 0) + (plane.flaps ? 0.6 : 0) + (weather && weather.rain ? 0.18 : 0));
-  const thrust = plane.throttle * a.accel * (plane.fuel > 0 ? 1 : 0);
-  const gravityAlong = -Math.sin(plane.pitch) * 9.8;
-  plane.speed += (thrust - dragC * plane.speed * plane.speed + gravityAlong) * dt;
-  plane.speed = clamp(plane.speed, 0, a.cruise * 1.65);
-  plane.fuel = Math.max(0, plane.fuel - plane.throttle * a.burn * dt * 0.32); // ~10 min endurance, jet ~4
-  plane.propAngle += dt * (6 + plane.throttle * 55);
-
-  // Stall: below stall speed (flaps lower it) the nose drops and lift fades.
-  const stallSpeed = a.stall * (plane.flaps ? 0.78 : 1);
-  plane.stalled = !plane.onGround && plane.speed < stallSpeed;
-  if (plane.stalled) plane.pitch = Math.max(-0.5, plane.pitch - dt * 0.55);
-
-  const ground = Math.max(terrainHeight(plane.x, plane.z), 0);
-  const fx = Math.sin(plane.heading), fz = Math.cos(plane.heading);
-
-  if (plane.onGround) {
-    plane.x += fx * plane.speed * dt;
-    plane.z += fz * plane.speed * dt;
-    const strip = onStrip(plane.x, plane.z);
-    plane.y = (strip ? strip.elev : Math.max(ground, 0)) + 2.2;
-    plane.pitch *= 0.9; plane.roll *= 0.85;
-    if (input.brake) plane.speed = Math.max(0, plane.speed - 16 * dt);
-    if (plane.speed > stallSpeed * 1.12 && input.pitch > 0.15) {
-      plane.onGround = false;
-      plane.pitch = 0.16;
-      return 'takeoff';
-    }
-    if (plane.speed > 26 && !strip && ground > 3) { damage(plane, 6 * dt); } // rough-field battering
-    plane.verticalSpeed = 0;
-    return null;
-  }
-
-  // Airborne: climb from pitch and excess speed, sink when stalled or slow.
-  const lift = clamp((plane.speed - stallSpeed * 0.72) / (a.cruise * 0.5), 0, 1.35);
-  let vy = Math.sin(plane.pitch) * plane.speed * lift - (plane.stalled ? 11 : 0);
-  vy += Math.sin(plane.x * 0.01 + plane.z * 0.013) * gust * 2.4; // storm turbulence
-  plane.verticalSpeed = vy;
-  plane.x += fx * Math.cos(plane.pitch) * plane.speed * dt;
-  plane.z += fz * Math.cos(plane.pitch) * plane.speed * dt;
-  plane.y += vy * dt;
-  plane.y = Math.min(plane.y, 2400);
-
-  // Touchdown / crash resolution against strip, sea and terrain.
-  const strip = onStrip(plane.x, plane.z);
-  const surface = strip ? strip.elev : ground;
-  if (plane.y <= surface + 2.2) {
-    const aligned = strip ? Math.abs(angleDiff(plane.heading, strip.heading)) < 0.42
-      || Math.abs(angleDiff(plane.heading, strip.heading + Math.PI)) < 0.42 : false;
-    const gentle = vy > -4.2 && Math.abs(plane.roll) < 0.34;
-    if (strip && plane.gear && aligned && gentle && plane.speed < a.cruise * 1.05) {
-      plane.onGround = true;
-      plane.y = strip.elev + 2.2;
-      plane.fuel = a.fuel; plane.hull = Math.min(a.hull, plane.hull + 45);
-      return vy > -1.6 ? 'landing:greased' : vy > -3 ? 'landing:firm' : 'landing:hard';
-    }
-    if (!strip && ground <= 0.5 && a.kind === 'float' && gentle && plane.speed < a.cruise) {
-      plane.onGround = true; plane.y = 2.2;
-      return 'landing:firm'; // seaplane settles on the water
-    }
-    if (!strip && ground > 3 && plane.gear && gentle && plane.speed < stallSpeed * 1.25) {
-      plane.onGround = true; plane.y = ground + 2.2;
-      damage(plane, 14);
-      return 'landing:hard'; // rough-field arrival, bent but alive
-    }
-    damage(plane, 999);
-    return ground <= 0.5 ? 'crash:sea' : 'crash:terrain';
-  }
-  if (plane.hull <= 0) return 'crash:hull';
-  return null;
+function shade(hex,f){const n=parseInt(hex.slice(1),16);let r=n>>16,g=n>>8&255,b=n&255;
+ r=Math.min(255,r*f)|0;g=Math.min(255,g*f)|0;b=Math.min(255,b*f)|0;return`rgb(${r},${g},${b})`;}
+function poly(c,pts,fill){c.beginPath();pts.forEach((p,i)=>i?c.lineTo(p[0],p[1]):c.moveTo(p[0],p[1]));c.closePath();c.fillStyle=fill;c.fill();}
+function ell(c,x,y,rx,ry,fill,rot=0){c.beginPath();c.ellipse(x,y,rx,ry,rot,0,6.29);c.fillStyle=fill;c.fill();}
+// Detailed rear-quarter chase aircraft. s = half wingspan px. Bank via roll.
+export function drawChase(c,cx,cy,s,ac,roll,pitch,t,thr){
+ c.save();c.translate(cx,cy+Math.sin(t*2.1)*3);c.rotate(roll*.82);c.scale(1,.6-pitch*.1); // rear-view foreshortening
+ const W=ac.wing,B=ac.body,T=ac.trim,jet=ac.kind==='jet',glider=ac.kind==='glider';
+ const span=s*(glider?1.25:1),sweep=jet?.34:.1;
+ // contrails / wingtip vortices
+ c.strokeStyle='rgba(255,255,255,.32)';c.lineWidth=3;c.lineCap='round';
+ for(const d of[-1,1]){c.beginPath();c.moveTo(d*span*.97,s*.12);c.quadraticCurveTo(d*span,s*.34,d*span*.94,s*.55);c.stroke();}
+ // tailplane (near camera, below fuselage tail)
+ for(const d of[-1,1]){poly(c,[[d*s*.04,s*.44],[d*s*.52,s*.58],[d*s*.54,s*.68],[d*s*.05,s*.58]],shade(W,.82));
+  poly(c,[[d*s*.04,s*.44],[d*s*.52,s*.58],[d*s*.52,s*.63],[d*s*.05,s*.53]],shade(W,1.1));}
+ // wings: underside shadow, top surface gradient, leading-edge thickness, aileron line
+ for(const d of[-1,1]){
+  const tipY=s*(.1-sweep),rootY=-s*.02; // tips swept back + dihedral taper
+  poly(c,[[d*s*.07,rootY+s*.15],[d*span,tipY+s*.045],[d*span,tipY+s*.11],[d*s*.07,rootY+s*.22]],shade(W,.48)); // thickness/shadow
+  const g=c.createLinearGradient(0,-s*.2,0,s*.25);g.addColorStop(0,shade(W,1.22));g.addColorStop(.6,W);g.addColorStop(1,shade(W,.72));
+  poly(c,[[d*s*.06,rootY-s*.15],[d*span,tipY-s*.05],[d*span,tipY+s*.05],[d*s*.07,rootY+s*.16]],g);
+  poly(c,[[d*s*.06,rootY-s*.15],[d*span,tipY-s*.05],[d*span,tipY-s*.015],[d*s*.06,rootY-s*.08]],shade(W,1.35)); // leading edge light
+  poly(c,[[d*span*.9,tipY-s*.035],[d*span,tipY-s*.05],[d*span,tipY+s*.05],[d*span*.9,tipY+s*.045]],shade(T,1.1)); // tip cap
+  c.strokeStyle='rgba(0,0,0,.28)';c.lineWidth=2;c.beginPath();
+  c.moveTo(d*s*.3,rootY+s*.1);c.lineTo(d*span*.92,tipY+s*.07);c.stroke(); // aileron hinge
+  c.beginPath();c.moveTo(d*s*.55,rootY-s*.02);c.lineTo(d*s*.55,rootY+s*.11);c.stroke(); // panel line
+  ell(c,d*span*.99,tipY,s*.028,s*.045,d<0?'#ff2a2a':'#2aff6a'); // nav light
+  c.globalAlpha=.3;ell(c,d*span*.99,tipY,s*.06,s*.09,d<0?'#ff2a2a':'#2aff6a');c.globalAlpha=1;
+  if(ac.kind==='twin'){ // engine nacelle + prop disc on wing
+   ell(c,d*s*.46,-s*.05,s*.09,s*.16,shade(B,.85));
+   c.strokeStyle='rgba(20,20,24,.45)';c.lineWidth=3;c.beginPath();c.ellipse(d*s*.46,-s*.2,s*.15,s*.045,0,0,6.29);c.stroke();}
+ }
+ if(ac.kind==='biplane'){for(const d of[-1,1]){ // upper wing + struts
+   poly(c,[[d*s*.05,-s*.34],[d*span*.86,-s*.4],[d*span*.86,-s*.3],[d*s*.05,-s*.22]],shade(W,1.05));
+   c.strokeStyle=shade(T,1);c.lineWidth=3;for(const f of[.3,.62]){c.beginPath();c.moveTo(d*s*f,-s*.3);c.lineTo(d*s*f,-s*.02);c.stroke();}}}
+ if(ac.kind==='float'){for(const d of[-1,1]){poly(c,[[d*s*.2,s*.3],[d*s*.3,s*.3],[d*s*.3,s*.62],[d*s*.18,s*.6]],shade(T,1.1));
+   c.strokeStyle=T;c.lineWidth=4;c.beginPath();c.moveTo(d*s*.24,s*.32);c.lineTo(d*s*.1,s*.08);c.stroke();}}
+ // fuselage: tapered, vertical gradient, spine highlight, cheatline
+ const fg=c.createLinearGradient(-s*.17,0,s*.17,0);
+ fg.addColorStop(0,shade(B,.55));fg.addColorStop(.38,shade(B,1.18));fg.addColorStop(.62,B);fg.addColorStop(1,shade(B,.45));
+ c.beginPath();c.moveTo(0,-s*.46);
+ c.bezierCurveTo(s*.19,-s*.4,s*.21,-s*.12,s*.16,s*.16);
+ c.bezierCurveTo(s*.12,s*.4,s*.06,s*.53,0,s*.56);
+ c.bezierCurveTo(-s*.06,s*.53,-s*.12,s*.4,-s*.16,s*.16);
+ c.bezierCurveTo(-s*.21,-s*.12,-s*.19,-s*.4,0,-s*.46);c.fillStyle=fg;c.fill();
+ c.strokeStyle=shade(T,1);c.lineWidth=s*.035;c.beginPath();c.moveTo(-s*.12,s*.05);c.quadraticCurveTo(0,s*.16,s*.12,s*.05);c.stroke(); // cheatline band
+ // canopy with glass gradient + highlight
+ const cg=c.createLinearGradient(-s*.09,-s*.5,s*.09,-s*.1);
+ cg.addColorStop(0,'#bfe6f5');cg.addColorStop(.45,'#2a6a96');cg.addColorStop(1,'#10283e');
+ ell(c,0,-s*.16,s*.1,s*.16,cg);
+ ell(c,-s*.04,-s*.23,s*.03,s*.07,'rgba(255,255,255,.75)',.25);
+ c.strokeStyle='rgba(10,16,24,.6)';c.lineWidth=2;c.beginPath();c.ellipse(0,-s*.16,s*.1,s*.16,0,0,6.29);c.stroke();
+ c.strokeStyle='rgba(10,16,24,.45)';c.beginPath();c.moveTo(-s*.095,-s*.16);c.lineTo(s*.095,-s*.16);c.stroke(); // canopy frame
+ // vertical fin at tail (near), with trim stripe + rudder line
+ poly(c,[[-s*.028,s*.3],[s*.028,s*.3],[s*.05,s*.66],[-s*.05,s*.66]],shade(B,.8));
+ poly(c,[[-s*.05,s*.6],[s*.05,s*.6],[s*.052,s*.66],[-s*.052,s*.66]],T);
+ ell(c,0,s*.68,s*.03,s*.03,'#ffffff'); // tail strobe
+ // nose: prop blur disc in correct plane (wide shallow ellipse at far end) or jet exhaust
+ if(jet){const eg=c.createRadialGradient(0,s*.56,2,0,s*.56,s*.18);
+   eg.addColorStop(0,'rgba(255,220,150,.95)');eg.addColorStop(.5,`rgba(255,140,40,${.35+thr*.4})`);eg.addColorStop(1,'rgba(255,100,20,0)');
+   ell(c,0,s*.58,s*.12,s*.16,eg);ell(c,0,s*.54,s*.07,s*.07,'#2a2f38');}
+ else if(!glider){c.save();c.translate(0,-s*.48);c.scale(1,1.55); // undo foreshorten: prop disc faces camera, near-circular
+   c.fillStyle='rgba(18,20,26,.10)';c.beginPath();c.ellipse(0,0,s*.3,s*.3,0,0,6.29);c.fill();
+   c.strokeStyle='rgba(18,20,26,.5)';c.lineWidth=3;c.beginPath();c.ellipse(0,0,s*.3,s*.3,0,0,6.29);c.stroke();
+   c.strokeStyle='rgba(255,220,120,.6)';c.lineWidth=2.4;c.beginPath();c.ellipse(0,0,s*.3,s*.3,0,Math.PI*.1,Math.PI*.7);c.stroke();
+   for(const a of[.5,2.6,4.7]){c.strokeStyle='rgba(20,24,32,.55)';c.lineWidth=s*.035;c.beginPath();c.moveTo(0,0);c.lineTo(Math.cos(a+t*9)*s*.28,Math.sin(a+t*9)*s*.28);c.stroke();}
+   ell(c,0,0,s*.045,s*.045,shade(T,1.2));c.restore();}
+ c.restore();
 }
-
-export function damage(plane, amount) {
-  plane.hull = Math.max(0, plane.hull - amount);
-  plane.smoke = plane.hull < plane.aircraft.hull * 0.45 ? 1 : 0;
+// Hangar side-profile icon, fully inside a w×h box.
+export function drawIcon(c,x,y,w,h,ac){
+ c.save();c.translate(x+w/2,y+h/2);const s=Math.min(w/2.35,h/1.35);
+ const B=ac.body,W=ac.wing,T=ac.trim;
+ if(ac.kind==='float'){for(const dy of[s*.42]){poly(c,[[-s*.8,dy],[s*.75,dy],[s*.95,dy+s*.14],[-s*.6,dy+s*.14]],shade(T,1.15));
+   c.strokeStyle=T;c.lineWidth=3;c.beginPath();c.moveTo(-s*.3,s*.18);c.lineTo(-s*.35,dy);c.moveTo(s*.35,s*.18);c.lineTo(s*.3,dy);c.stroke();}}
+ // tail fin + tailplane
+ poly(c,[[-s*.95,-s*.02],[-s*.78,-s*.72],[-s*.46,-s*.68],[-s*.52,s*.02]],shade(W,.95));
+ poly(c,[[-s*.78,-s*.72],[-s*.46,-s*.68],[-s*.5,-s*.5],[-s*.7,-s*.52]],shade(T,1.1));
+ poly(c,[[-s*1.0,s*.08],[-s*.55,-s*.02],[-s*.5,s*.16],[-s*.92,s*.2]],shade(W,.75));
+ // fuselage gradient (deep body, tapered tail, rounded nose)
+ const g=c.createLinearGradient(0,-s*.4,0,s*.42);g.addColorStop(0,shade(B,1.28));g.addColorStop(.5,B);g.addColorStop(1,shade(B,.5));
+ c.beginPath();c.moveTo(-s*1.04,-s*.04);c.quadraticCurveTo(-s*.45,-s*.34,s*.3,-s*.3);
+ c.quadraticCurveTo(s*.92,-s*.26,s*1.06,s*.02);c.quadraticCurveTo(s*.94,s*.3,s*.3,s*.38);
+ c.quadraticCurveTo(-s*.5,s*.4,-s*1.04,s*.14);c.closePath();c.fillStyle=g;c.fill();
+ c.strokeStyle=T;c.lineWidth=s*.08;c.beginPath();c.moveTo(-s*.88,s*.16);c.quadraticCurveTo(0,s*.3,s*.92,s*.12);c.stroke();
+ for(let i=0;i<3;i++)ell(c,s*(.52+i*.17),-s*.1,s*.055,s*.07,'#dceef6'); // cabin windows
+ // canopy bubble
+ const cg=c.createLinearGradient(0,-s*.62,0,-s*.1);cg.addColorStop(0,'#cfeef8');cg.addColorStop(1,'#1c4a6e');
+ c.beginPath();c.ellipse(s*.02,-s*.32,s*.29,s*.23,-.06,Math.PI,0);c.closePath();c.fillStyle=cg;c.fill();
+ c.strokeStyle='rgba(10,16,24,.5)';c.lineWidth=2;c.beginPath();
+ c.ellipse(s*.02,-s*.32,s*.29,s*.23,-.06,Math.PI,0);c.stroke();
+ ell(c,-s*.1,-s*.45,s*.11,s*.045,'rgba(255,255,255,.85)',-.2);
+ // wing(s)
+ if(ac.kind==='biplane'){poly(c,[[-s*.25,-s*.62],[s*.55,-s*.66],[s*.6,-s*.5],[-s*.2,-s*.46]],shade(W,1.1));
+   c.strokeStyle=T;c.lineWidth=3;for(const fx of[-.1,.35]){c.beginPath();c.moveTo(s*fx,-s*.5);c.lineTo(s*fx,s*.3);c.stroke();}}
+ const sweep=ac.kind==='jet'?.3:.05,span=ac.kind==='glider'?.8:.64;
+ poly(c,[[-s*.28,s*.1],[s*(sweep-.62),s*span],[s*(sweep-.2),s*span],[s*.38,s*.04]],shade(W,.92));
+ poly(c,[[-s*.28,s*.1],[s*(sweep-.62),s*span],[s*(sweep-.48),s*span],[s*.02,s*.06]],shade(W,1.2));
+ c.strokeStyle='rgba(0,0,0,.3)';c.lineWidth=2;c.beginPath();
+ c.moveTo(-s*.05,s*.22);c.lineTo(s*(sweep-.42),s*(span-.05));c.stroke();
+ if(ac.kind==='twin')ell(c,s*.55,s*.28,s*.22,s*.13,shade(B,.8));
+ // nose prop disc (vertical plane) / jet intake
+ if(ac.kind==='jet'){ell(c,s*1.0,s*.02,s*.09,s*.16,'#141a22');}
+ else if(ac.kind!=='glider'){c.fillStyle='rgba(20,22,28,.28)';c.beginPath();c.ellipse(s*1.12,0,s*.07,s*.52,0,0,6.29);c.fill();
+   ell(c,s*1.06,0,s*.09,s*.09,shade(T,1.2));}
+ ell(c,-s*.98,-s*.55,s*.045,s*.045,'#ff4040');
+ c.restore();
 }
-
-export function clamp(v, lo, hi) { return Math.max(lo, Math.min(hi, v)); }
-export function angleDiff(a, b) {
-  let d = a - b;
-  while (d > Math.PI) d -= Math.PI * 2;
-  while (d < -Math.PI) d += Math.PI * 2;
-  return d;
-}
-
-/**
- * Paint the player's aircraft large in chase view: fuselage, tapered wings with
- * livery stripes, tail, canopy glint, spinning prop disc or jet exhaust, floats
- * or second wing per type, gear legs, nav lights and damage smoke.
- */
-export function drawAircraft(ctx, plane, cx, cy, scale, time) {
-  const a = plane.aircraft;
-  const w = 330 * scale * a.span;
-  ctx.save();
-  ctx.translate(cx, cy);
-  ctx.rotate(plane.roll * 0.92);
-  // Soft shadow ellipse under the airframe sells height above the terrain.
-  ctx.fillStyle = 'rgba(8,18,28,0.28)';
-  ctx.beginPath(); ctx.ellipse(0, 74 * scale, w * 0.42, 15 * scale, 0, 0, Math.PI * 2); ctx.fill();
-
-  const wingY = 6 * scale, wingH = 34 * scale;
-  const drawWing = (y, ww, hh, col) => {
-    ctx.fillStyle = col;
-    ctx.beginPath();
-    ctx.moveTo(-ww / 2, y + hh * 0.42);
-    ctx.quadraticCurveTo(-ww * 0.28, y - hh * 0.55, -34 * scale, y - hh * 0.3);
-    ctx.lineTo(34 * scale, y - hh * 0.3);
-    ctx.quadraticCurveTo(ww * 0.28, y - hh * 0.55, ww / 2, y + hh * 0.42);
-    ctx.quadraticCurveTo(ww * 0.3, y + hh * 0.72, 30 * scale, y + hh * 0.55);
-    ctx.lineTo(-30 * scale, y + hh * 0.55);
-    ctx.quadraticCurveTo(-ww * 0.3, y + hh * 0.72, -ww / 2, y + hh * 0.42);
-    ctx.fill();
-    ctx.strokeStyle = 'rgba(10,16,24,0.55)'; ctx.lineWidth = 2.4 * scale; ctx.stroke();
-  };
-  if (a.kind === 'biplane') { drawWing(wingY - 30 * scale, w * 0.94, wingH * 0.8, a.wing); }
-  drawWing(wingY, w, wingH, a.wing);
-  // Livery stripes + roundels on the main wing.
-  ctx.fillStyle = a.accent;
-  ctx.fillRect(-w * 0.44, wingY + 2 * scale, w * 0.13, 9 * scale);
-  ctx.fillRect(w * 0.31, wingY + 2 * scale, w * 0.13, 9 * scale);
-  for (const sx of [-1, 1]) {
-    ctx.beginPath(); ctx.arc(sx * w * 0.385, wingY + 7 * scale, 11 * scale, 0, Math.PI * 2);
-    ctx.fillStyle = '#f4f1e6'; ctx.fill();
-    ctx.beginPath(); ctx.arc(sx * w * 0.385, wingY + 7 * scale, 6.5 * scale, 0, Math.PI * 2);
-    ctx.fillStyle = a.accent; ctx.fill();
-  }
-  // Nav lights: red port, green starboard, blinking strobe.
-  ctx.fillStyle = '#ff3b30'; glowDot(ctx, -w / 2 + 3, wingY + 12 * scale, 4.5 * scale);
-  ctx.fillStyle = '#2ee66b'; glowDot(ctx, w / 2 - 3, wingY + 12 * scale, 4.5 * scale);
-  if (Math.sin(time * 5) > 0.72) { ctx.fillStyle = '#ffffff'; glowDot(ctx, 0, -58 * scale, 5 * scale); }
-
-  // Fuselage: tapered body from tail (near camera) to nose (far, up-screen).
-  const grad = ctx.createLinearGradient(-30 * scale, 0, 30 * scale, 0);
-  grad.addColorStop(0, shade(a.body, -34)); grad.addColorStop(0.5, a.body); grad.addColorStop(1, shade(a.body, -22));
-  ctx.fillStyle = grad;
-  ctx.beginPath();
-  ctx.moveTo(-17 * scale, 58 * scale);
-  ctx.quadraticCurveTo(-30 * scale, 8 * scale, -21 * scale, -44 * scale);
-  ctx.quadraticCurveTo(-13 * scale, -78 * scale, 0, -86 * scale);
-  ctx.quadraticCurveTo(13 * scale, -78 * scale, 21 * scale, -44 * scale);
-  ctx.quadraticCurveTo(30 * scale, 8 * scale, 17 * scale, 58 * scale);
-  ctx.quadraticCurveTo(0, 68 * scale, -17 * scale, 58 * scale);
-  ctx.fill();
-  ctx.strokeStyle = 'rgba(10,16,24,0.5)'; ctx.lineWidth = 2.2 * scale; ctx.stroke();
-  // Cheatline stripe along the spine.
-  ctx.fillStyle = a.accent;
-  ctx.beginPath();
-  ctx.moveTo(-6 * scale, 60 * scale); ctx.lineTo(-4 * scale, -70 * scale);
-  ctx.lineTo(4 * scale, -70 * scale); ctx.lineTo(6 * scale, 60 * scale); ctx.closePath(); ctx.fill();
-
-  // Canopy with sky glint.
-  const canopy = ctx.createLinearGradient(0, -66 * scale, 0, -18 * scale);
-  canopy.addColorStop(0, '#bfe6ff'); canopy.addColorStop(0.55, '#3d7ea8'); canopy.addColorStop(1, '#17384f');
-  ctx.fillStyle = canopy;
-  ctx.beginPath(); ctx.ellipse(0, -40 * scale, 14.5 * scale, 27 * scale, 0, 0, Math.PI * 2); ctx.fill();
-  ctx.strokeStyle = 'rgba(8,14,20,0.65)'; ctx.stroke();
-  ctx.fillStyle = 'rgba(255,255,255,0.75)';
-  ctx.beginPath(); ctx.ellipse(-5 * scale, -52 * scale, 4 * scale, 11 * scale, -0.25, 0, Math.PI * 2); ctx.fill();
-
-  // Tailplane + fin at the near end.
-  drawWing(52 * scale, w * 0.42, 17 * scale, a.wing);
-  ctx.fillStyle = a.accent;
-  ctx.beginPath();
-  ctx.moveTo(-4 * scale, 62 * scale); ctx.lineTo(0, 16 * scale); ctx.lineTo(5 * scale, 62 * scale);
-  ctx.closePath(); ctx.fill();
-  ctx.fillStyle = '#f4f1e6';
-  ctx.font = `700 ${13 * scale}px system-ui, sans-serif`;
-  ctx.textAlign = 'center';
-  ctx.fillText(a.id.slice(0, 2).toUpperCase(), 0, 56 * scale);
-
-  // Prop disc / jet exhaust / floats / gear.
-  if (a.kind === 'jet') {
-    const flame = (26 + plane.throttle * 66) * scale * (0.9 + Math.sin(time * 31) * 0.12);
-    const fg = ctx.createLinearGradient(0, 58 * scale, 0, 58 * scale + flame);
-    fg.addColorStop(0, 'rgba(255,240,200,0.95)'); fg.addColorStop(0.4, 'rgba(255,150,50,0.75)');
-    fg.addColorStop(1, 'rgba(255,80,30,0)');
-    ctx.fillStyle = fg;
-    ctx.beginPath();
-    ctx.moveTo(-9 * scale, 58 * scale); ctx.lineTo(0, 58 * scale + flame); ctx.lineTo(9 * scale, 58 * scale);
-    ctx.closePath(); ctx.fill();
-  } else {
-    ctx.save();
-    ctx.translate(0, -84 * scale);
-    ctx.fillStyle = 'rgba(20,26,34,0.20)';
-    ctx.beginPath(); ctx.ellipse(0, 0, 52 * scale, 10 * scale, 0, 0, Math.PI * 2); ctx.fill();
-    ctx.rotate(Math.sin(plane.propAngle) * 0.5);
-    ctx.fillStyle = 'rgba(24,30,38,0.85)';
-    ctx.beginPath(); ctx.ellipse(0, 0, 54 * scale, 5.5 * scale, 0, 0, Math.PI * 2); ctx.fill();
-    ctx.fillStyle = a.accent;
-    ctx.beginPath(); ctx.arc(0, 0, 7 * scale, 0, Math.PI * 2); ctx.fill();
-    ctx.restore();
-  }
-  if (a.kind === 'float') {
-    ctx.fillStyle = shade(a.accent, 8);
-    for (const sx of [-1, 1]) {
-      ctx.beginPath(); ctx.ellipse(sx * 34 * scale, 34 * scale, 9 * scale, 44 * scale, 0, 0, Math.PI * 2); ctx.fill();
-      ctx.strokeStyle = 'rgba(10,16,24,0.5)'; ctx.stroke();
-    }
-  }
-  if (plane.gear) {
-    ctx.strokeStyle = '#1c242e'; ctx.lineWidth = 4.5 * scale;
-    for (const sx of [-1, 1]) {
-      ctx.beginPath(); ctx.moveTo(sx * 26 * scale, 22 * scale); ctx.lineTo(sx * 38 * scale, 48 * scale); ctx.stroke();
-      ctx.fillStyle = '#141a21';
-      ctx.beginPath(); ctx.ellipse(sx * 39 * scale, 53 * scale, 7 * scale, 10 * scale, 0, 0, Math.PI * 2); ctx.fill();
-    }
-  }
-  if (plane.smoke) {
-    for (let i = 0; i < 7; i++) {
-      const t = (time * 1.4 + i / 7) % 1;
-      ctx.fillStyle = `rgba(40,42,46,${0.4 * (1 - t)})`;
-      ctx.beginPath();
-      ctx.arc(Math.sin(i * 7 + time) * 9 * scale, (30 + t * 120) * scale, (7 + t * 20) * scale, 0, Math.PI * 2);
-      ctx.fill();
-    }
-  }
-  ctx.restore();
-}
-
-function glowDot(ctx, x, y, r) {
-  ctx.save();
-  ctx.shadowColor = ctx.fillStyle; ctx.shadowBlur = 14;
-  ctx.beginPath(); ctx.arc(x, y, r, 0, Math.PI * 2); ctx.fill();
-  ctx.restore();
-}
-
-/** Lighten/darken a #rrggbb or rgb() colour by an amount in [-80,80]. */
-export function shade(color, amt) {
-  let r, g, b;
-  if (color.startsWith('#')) {
-    const n = parseInt(color.slice(1), 16);
-    r = n >> 16; g = (n >> 8) & 255; b = n & 255;
-  } else {
-    const m = color.match(/\d+/g) || [136, 136, 136];
-    r = Number(m[0]); g = Number(m[1]); b = Number(m[2]);
-  }
-  return `rgb(${clamp(r + amt, 0, 255)},${clamp(g + amt, 0, 255)},${clamp(b + amt, 0, 255)})`;
-}
+export {shade};
