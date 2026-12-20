@@ -49,7 +49,10 @@ export function drawHUD(c,W,H,st,target){
  if(st.stall)txt(c,'⚠ STALL',W/2,H*.24,'900 26px system-ui','#ff5040','center');
  if(p.fuel<18)txt(c,'⚠ LOW FUEL',W/2,H*.24+32,'800 18px system-ui','#ffb020','center');
  if(st.toast&&st.toastT>0){c.globalAlpha=Math.min(1,st.toastT);
-  txt(c,st.toast,W/2,H*.82,'800 21px system-ui','#7dffb0','center');c.globalAlpha=1;}
+  c.font='800 20px system-ui';const tw=c.measureText(st.toast).width+36;
+  rr(c,W/2-tw/2,H*.82-27,tw,38,19);c.fillStyle='rgba(8,26,18,.72)';c.fill();
+  c.strokeStyle='rgba(125,255,176,.45)';c.lineWidth=1.4;c.stroke();
+  txt(c,st.toast,W/2,H*.82,'800 20px system-ui','#7dffb0','center');c.globalAlpha=1;}
  if(st.paused){c.fillStyle='rgba(6,14,24,.55)';c.fillRect(0,0,W,H);
   txt(c,'PAUSED — P to resume',W/2,H/2,'900 34px system-ui','#ffffff','center');}
 }
@@ -69,17 +72,46 @@ function bar(c,label,v,col,y){txt(c,label,26,y+4,'700 11px system-ui','#cfe2f2')
  rr(c,66,y-6,150*Math.max(0,Math.min(100,v))/100,11,5);c.fillStyle=v<20?'#ff5040':col;c.fill();
  txt(c,String(Math.round(v)),264,y+4,'700 11px system-ui','#ffffff','right');}
 export function fmtTime(s){return`${Math.floor(s/60)}:${String(Math.floor(s%60)).padStart(2,'0')}`;}
+let mapCache=null;
+function prerenderMap(){ // smooth height-shaded archipelago, rendered once
+ const N=190,cv=document.createElement('canvas');cv.width=N;cv.height=N;
+ const g=cv.getContext('2d'),img=g.createImageData(N,N);
+ const colAt=h=>h<-40?[16,74,120]:h<-12?[24,104,156]:h<0?[64,170,180]:h<4?[232,212,154]:
+  h<60?[104,168,76]:h<140?[74,142,66]:h<250?[62,122,70]:h<440?[138,122,104]:[238,242,242];
+ for(let j=0;j<N;j++)for(let i=0;i<N;i++){
+  const wx=(i/N-.5)*10200,wz=(.5-j/N)*10200+700,h=groundH(wx,wz);
+  const hx=groundH(wx+90,wz),sh=Math.max(.72,Math.min(1.22,1+(h-hx)/160));
+  const[r,gg,b]=colAt(h),o=(j*N+i)*4;
+  img.data[o]=Math.min(255,r*sh);img.data[o+1]=Math.min(255,gg*sh);
+  img.data[o+2]=Math.min(255,b*sh);img.data[o+3]=255;}
+ g.putImageData(img,0,0);return cv;}
 function minimap(c,x,y,size,st){
- panel(c,x,y,size,size);rr(c,x+4,y+4,size-8,size-8,9);c.fillStyle='#14507e';c.fill();
- const sc=size/9500,cx=x+size/2,cy=y+size/2+8;
- for(let gx=-4600;gx<4600;gx+=230)for(let gz=-4200;gz<5600;gz+=230){
-  if(groundH(gx,gz+600)>0){c.fillStyle='rgba(94,170,84,.9)';
-   c.fillRect(cx+gx*sc-3,cy-(gz+600)*sc-3,6,6);}}
- c.fillStyle='#ffd23e';const goal=st.goals[st.gi];
- if(goal){c.beginPath();c.arc(cx+goal.x*sc,cy-goal.z*sc,4.5,0,6.29);c.fill();}
- c.save();c.translate(cx+st.p.x*sc,cy-st.p.z*sc);c.rotate(st.p.hdg);
- c.fillStyle='#ff5040';c.beginPath();c.moveTo(0,-8);c.lineTo(5,6);c.lineTo(-5,6);c.closePath();c.fill();c.restore();
- txt(c,'N',x+size/2,y+16,'800 12px system-ui','#ffd23e','center');
+ if(!mapCache)mapCache=prerenderMap();
+ panel(c,x,y,size,size);
+ c.save();rr(c,x+4,y+4,size-8,size-8,9);c.clip();
+ c.imageSmoothingEnabled=true;
+ c.drawImage(mapCache,x+4,y+4,size-8,size-8);
+ const sc=(size-8)/10200,cx=x+size/2,cy=y+size/2;
+ const mx=wx=>cx+wx*sc,mz=wz=>cy-(wz-700)*sc;
+ // strips + city
+ for(const s of[{x:0,z:0},{x:-2600,z:3400},{x:2800,z:4200}]){
+  c.fillStyle='#ffffff';c.fillRect(mx(s.x)-4,mz(s.z)-1.6,8,3.2);}
+ c.fillStyle='rgba(255,217,138,.95)';c.beginPath();c.arc(mx(650),mz(500),3,0,6.29);c.fill();
+ // remaining goals faint, current goal pulsing
+ st.goals.forEach((goal,i)=>{if(i<st.gi)return;
+  c.fillStyle=i===st.gi?'#ffd23e':'rgba(127,227,255,.75)';
+  c.beginPath();c.arc(mx(goal.x),mz(goal.z),i===st.gi?4.6:2.6,0,6.29);c.fill();
+  if(i===st.gi){c.strokeStyle='rgba(255,210,62,.8)';c.lineWidth=1.8;
+   c.beginPath();c.arc(mx(goal.x),mz(goal.z),7.5+Math.sin(st.t*4)*1.6,0,6.29);c.stroke();}});
+ // plane arrow with outline
+ c.save();c.translate(mx(st.p.x),mz(st.p.z));c.rotate(st.p.hdg);
+ c.beginPath();c.moveTo(0,-9);c.lineTo(5.5,6.5);c.lineTo(0,3.4);c.lineTo(-5.5,6.5);c.closePath();
+ c.fillStyle='#ff5040';c.fill();c.strokeStyle='#ffffff';c.lineWidth=1.6;c.stroke();c.restore();
+ c.restore();
+ txt(c,'ARCHIPELAGO',x+11,y+17,'800 9px system-ui','rgba(255,255,255,.85)');
+ txt(c,'N',x+size-14,y+18,'900 13px system-ui','#ffd23e','center');
+ c.fillStyle='#ffd23e';c.beginPath();
+ c.moveTo(x+size-14,y+21);c.lineTo(x+size-18,y+29);c.lineTo(x+size-10,y+29);c.closePath();c.fill();
 }
 export function drawCockpit(c,W,H,st){
  const{p,ac}=st,dashY=H*.74;
@@ -158,7 +190,9 @@ function headingGauge(c,x,y,r,p){gaugeFace(c,x,y,r);
  txt(c,`${String(deg).padStart(3,'0')}°`,x,y+r*.56,'800 16px system-ui','#ffffff','center');}
 export function drawHangar(c,W,H,sel,selSortie,t){
  // backdrop handled by render(); dim + title
- c.fillStyle='rgba(8,18,32,.45)';c.fillRect(0,0,W,H);
+ const dg=c.createLinearGradient(0,0,0,H);
+ dg.addColorStop(0,'rgba(8,18,32,.55)');dg.addColorStop(.5,'rgba(8,18,32,.38)');dg.addColorStop(1,'rgba(8,18,32,.62)');
+ c.fillStyle=dg;c.fillRect(0,0,W,H);
  txt(c,'SKYWARD ARCHIPELAGO',W/2,58,'900 46px system-ui','#ffffff','center');
  c.shadowColor='rgba(0,0,0,.5)';c.shadowBlur=8;
  txt(c,'8 aircraft · 12 sorties · 8 skies · 3 island strips — thread rings, drop mail, land gently',
@@ -168,12 +202,12 @@ export function drawHangar(c,W,H,sel,selSortie,t){
  AIRCRAFT.forEach((ac,i)=>{const x=gx+(i%4)*gw,y=gy+Math.floor(i/4)*(gh+12);
   rr(c,x+4,y,gw-8,gh,14);c.fillStyle=i===sel?'rgba(58,44,10,.88)':'rgba(10,22,38,.85)';c.fill();
   c.strokeStyle=i===sel?'#ffd23e':'rgba(150,200,235,.35)';c.lineWidth=i===sel?3.4:1.4;c.stroke();
-  drawIcon(c,x+12,y+10,gw-24,96,ac);
-  txt(c,ac.name,x+gw/2,y+132,'800 14px system-ui',i===sel?'#ffd23e':'#ffffff','center');
-  txt(c,ac.role,x+gw/2,y+152,'600 12px system-ui','#7fe3ff','center');
-  stat(c,x+16,y+176,gw-32,'SPD',ac.cruise/620);stat(c,x+16,y+196,gw-32,'TURN',ac.turn/1.4);
-  stat(c,x+16,y+216,gw-32,'FUEL',1.15-ac.fuel/2.6);
-  txt(c,`${ac.cruise} km/h · stall ${ac.stall}`,x+gw/2,y+gh-4,'600 11px system-ui','#cfe2f2','center');});
+  drawIcon(c,x+8,y+6,gw-16,112,ac);
+  txt(c,ac.name,x+gw/2,y+140,'800 15px system-ui',i===sel?'#ffd23e':'#ffffff','center');
+  txt(c,ac.role,x+gw/2,y+160,'600 12px system-ui','#7fe3ff','center');
+  stat(c,x+16,y+182,gw-32,'SPD',ac.cruise/620);stat(c,x+16,y+201,gw-32,'TURN',ac.turn/1.4);
+  stat(c,x+16,y+220,gw-32,'FUEL',1.15-ac.fuel/2.6);
+  txt(c,`${ac.cruise} km/h · stall ${ac.stall}`,x+gw/2,y+gh-5,'600 11px system-ui','#cfe2f2','center');});
  // sorties right (12 rows compact)
  const sx=W*.60,sw=W-sx-26;
  txt(c,'SORTIES — click or ↑↓, Enter to fly',sx+sw/2,gy+2,'800 15px system-ui','#ffd23e','center');
