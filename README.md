@@ -31,9 +31,10 @@ stall, a greased landing against a bent airframe.
 - **A real heightfield archipelago** with **9 landmarks**: Palm Bay city,
   Ember Peak volcano (lava crater and smoke), Frost Crown, Coral Lighthouse
   with a rotating beam, Turbine Ridge, Sister Isles, harbor and bridge,
-  Lantern Village, Coral Reef — patchwork fields, roads with centre lines,
-  1,100 trees and 260 palms, 221 buildings with lit windows, 14 wind
-  turbines, 26 sailboats, approach/PAPI/edge lights on every strip.
+  Lantern Village, Coral Reef — patchwork fields, shore foam and sun glitter
+  on the sea, 1,318 trees and 182 palms, 323 buildings with lit windows,
+  14 wind turbines, 14 sailboats, hot-air balloons, approach/PAPI/edge
+  lights on every strip.
 - **Honest flight model**: banked turns, stall with nose-drop, gear/flap drag,
   fuel burn, hull damage and smoke, ground roll, take-off, graded landings
   (greased/firm/hard), refuel and repair on touchdown, engine-out glides.
@@ -69,13 +70,16 @@ One job per file under `game/src/`:
 
 - `data.js` — aircraft, skies, sorties, strips, landmarks, ranks (all content tables)
 - `world.js` — deterministic island heightfield, airfield pads, scenery generation
-- `aircraft.js` — flight model (stall, banked turns, landings) + aircraft painter
-- `missions.js` — ring courses, drop pads, photo goals, scoring and ranks
-- `render.js` — perspective camera, terrain mesh, runways, rings, towns, clouds
-- `hud.js` — compass/tape HUD, minimap, cockpit gauges, hangar menu, debrief
-- `input.js` — keyboard + mouse flight controls
+- `aircraft.js` — shaded vector painter for all 8 airframes (prop blur, jet
+  exhaust, floats, double wing, twin nacelles, long glider wing)
+- `render.js` — perspective camera, terrain mesh, sea glitter, runways,
+  glowing rings, towns, clouds, aurora, contrails
+- `hud.js` — compass tape, big SPD/ALT panels, minimap, cockpit six-pack,
+  hangar menu, debrief
 - `audio.js` — procedural WebAudio engine/wind/effects
-- `main.js` — boot, screen flow, fixed-step loop, screenshot scene staging
+- `main.js` — boot, flight model (stall, banked turns, graded landings),
+  missions and scoring, keyboard + mouse input, screenshot scene staging
+  (`?scene=chase|cockpit|night|hangar`)
 
 `main.ts` at the root hands the game in: it copies `game/` and `screenshots/`
 to `/output` and writes `dossier.json` with `buildDossier` from
